@@ -81,6 +81,106 @@ class RustHybridStep(Step):
             "events": "integer",                # total stochastic events across replicates
         }
 
+    # ── Contract (design-by-contract; see docs/superpowers/specs/2026-12-21-*) ──
+    # The conservation `ensures` is PROVEN in the Rust crate
+    # (conserve::proofs::mass_balanced_firing_conserves_total, `cargo kani`) and
+    # lifted here with trust=proven. It is an engine invariant (this Step has no
+    # counts ports), gated by the mass_balanced_reactions config requirement.
+    PROCESS_CONTRACT = {
+        "config_requires": [
+            {"name": "positive_dt", "expr": "config.dt > 0"},
+            {"name": "positive_horizon", "expr": "config.t_end > 0"},
+            {"name": "replicates", "expr": "config.n_replicates >= 1"},
+            {"name": "samples_within_horizon",
+             "expr": "max(config.sample_times) <= config.t_end"},
+            {"name": "mass_balanced_reactions",
+             "expr": "for every reaction r: sum(r.stoichiometry) == 0",
+             "checked_when": "ir_path readable"},
+            {"name": "representable",
+             "expr": "every species initial count < 2^53 (the f64-exact integer "
+                     "domain the engine applies stoichiometry in)",
+             "checked_when": "ir_path readable"},
+        ],
+        "config_ensures": [
+            {"name": "face_determined",
+             "expr": "outputs == {observable, sim_seconds, steps, events}"},
+        ],
+        "ensures": [
+            {"name": "firing_conserves_total",
+             "expr": "stochastic firing conserves the total molecule count for "
+                     "mass-balanced reactions, bit-exact WHILE every count stays "
+                     "representable as an f64 integer (< 2^53); outside that domain "
+                     "the f64 engine path is not conservative",
+             "trust": "proven",
+             "proof": "kani:mass_balanced_firing_conserves_total",
+             "proof_bound": "i64 model, |count| <= 1e6 (bounded proof)",
+             "scope": "engine_invariant"},
+        ],
+    }
+
+    @classmethod
+    def process_contract(cls):
+        """The Step's design-by-contract: config_requires / config_ensures /
+        ensures (each ensures tagged with its trust level)."""
+        return cls.PROCESS_CONTRACT
+
+    @staticmethod
+    def validate_config(config):
+        """Pre-runtime config check against config_requires. Returns
+        ``(ok, findings)``; ``ok`` is False (fail-loud) when any requirement is
+        violated. Pure — reads the IR file only to check mass balance."""
+        findings = []
+
+        def _fail(name, message):
+            findings.append({"name": name, "message": message})
+
+        dt = config.get("dt", 0.1)
+        if not (isinstance(dt, (int, float)) and dt > 0):
+            _fail("positive_dt", f"config.dt must be > 0, got {dt!r}")
+        t_end = config.get("t_end", 300.0)
+        if not (isinstance(t_end, (int, float)) and t_end > 0):
+            _fail("positive_horizon", f"config.t_end must be > 0, got {t_end!r}")
+        n = config.get("n_replicates", 50)
+        if not (isinstance(n, int) and n >= 1):
+            _fail("replicates", f"config.n_replicates must be >= 1, got {n!r}")
+        samples = config.get("sample_times", []) or []
+        if samples and isinstance(t_end, (int, float)) and max(samples) > t_end + 1e-9:
+            _fail("samples_within_horizon",
+                  f"max(sample_times)={max(samples)} exceeds t_end={t_end}")
+
+        ir_path = config.get("ir_path")
+        if ir_path:
+            try:
+                model = json.loads(Path(ir_path).read_text())
+            except (OSError, ValueError) as err:
+                _fail("mass_balanced_reactions", f"could not read IR {ir_path!r}: {err}")
+            else:
+                unbalanced = [
+                    r.get("id", "<unnamed>")
+                    for r in model.get("reactions", [])
+                    if sum((r.get("stoichiometry") or {}).values()) != 0
+                ]
+                if unbalanced:
+                    _fail("mass_balanced_reactions",
+                          "reactions are not mass-balanced, so the proven "
+                          f"total-conservation ensures does not apply: {unbalanced}")
+                # The proven conservation is bit-exact only in the f64-representable
+                # integer domain (< 2^53). An initial count at/above that bound is
+                # already outside the domain the ensures is claimed in.
+                representable_max = 2 ** 53
+                too_big = [
+                    s.get("id", "<unnamed>")
+                    for s in model.get("species", [])
+                    if abs(float(s.get("initial", 0) or 0)) >= representable_max
+                ]
+                if too_big:
+                    _fail("representable",
+                          "initial counts at/above 2^53 are outside the f64-exact "
+                          "integer domain, so the proven conservation ensures does "
+                          f"not apply: {too_big}")
+
+        return (len(findings) == 0, findings)
+
     def update(self, state):
         ir_path = str(self.config["ir_path"])
         if not ir_path:
