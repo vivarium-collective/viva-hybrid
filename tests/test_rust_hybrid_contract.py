@@ -11,9 +11,9 @@ import json
 from viva_hybrid.processes.rust_hybrid import RustHybridStep
 
 
-def _ir(tmp_path, reactions, name="ir.json"):
+def _ir(tmp_path, reactions, name="ir.json", species=None):
     p = tmp_path / name
-    p.write_text(json.dumps({"params": {}, "species": [], "reactions": reactions}))
+    p.write_text(json.dumps({"params": {}, "species": species or [], "reactions": reactions}))
     return str(p)
 
 
@@ -25,12 +25,35 @@ def test_contract_reports_proven_conservation():
     assert e["proof"] == "kani:mass_balanced_firing_conserves_total"
     assert e["scope"] == "engine_invariant"
     assert "conserv" in e["expr"].lower()
+    # The proof is i64 but the engine applies stoichiometry on f64, where integer
+    # addition is bit-exact only below 2^53. The ensures must state that domain, so
+    # "proven" is never read as a guarantee outside it.
+    assert "2^53" in e["expr"] or "representable" in e["expr"].lower()
 
 
 def test_config_requires_present():
     c = RustHybridStep.process_contract()
     names = {r["name"] for r in c["config_requires"]}
-    assert {"positive_dt", "positive_horizon", "mass_balanced_reactions"} <= names
+    assert {"positive_dt", "positive_horizon", "mass_balanced_reactions",
+            "representable"} <= names
+
+
+def test_validate_config_rejects_unrepresentable_counts(tmp_path):
+    # Balanced reactions, but an initial count at/above 2^53 — the f64 engine path
+    # can no longer conserve bit-exactly, so the proven ensures is out of its domain.
+    big = float(2 ** 53)
+    ir = _ir(
+        tmp_path,
+        [{"id": "iso", "stoichiometry": {"A": -1, "B": 1}}],
+        "big.json",
+        species=[{"id": "A", "initial": big}, {"id": "B", "initial": 0.0}],
+    )
+    ok, findings = RustHybridStep.validate_config(
+        {"dt": 0.1, "t_end": 10.0, "n_replicates": 1, "sample_times": [5.0], "ir_path": ir}
+    )
+    assert ok is False, "unrepresentable initial counts must not pass"
+    rep = [f for f in findings if f["name"] == "representable"]
+    assert rep and "A" in rep[0]["message"], f"must name the offending species: {findings}"
 
 
 def test_validate_config_fails_loud_on_bad_dt():

@@ -96,6 +96,10 @@ class RustHybridStep(Step):
             {"name": "mass_balanced_reactions",
              "expr": "for every reaction r: sum(r.stoichiometry) == 0",
              "checked_when": "ir_path readable"},
+            {"name": "representable",
+             "expr": "every species initial count < 2^53 (the f64-exact integer "
+                     "domain the engine applies stoichiometry in)",
+             "checked_when": "ir_path readable"},
         ],
         "config_ensures": [
             {"name": "face_determined",
@@ -103,10 +107,13 @@ class RustHybridStep(Step):
         ],
         "ensures": [
             {"name": "firing_conserves_total",
-             "expr": "stochastic firing conserves the total molecule count "
-                     "for mass-balanced reactions (bit-exact)",
+             "expr": "stochastic firing conserves the total molecule count for "
+                     "mass-balanced reactions, bit-exact WHILE every count stays "
+                     "representable as an f64 integer (< 2^53); outside that domain "
+                     "the f64 engine path is not conservative",
              "trust": "proven",
              "proof": "kani:mass_balanced_firing_conserves_total",
+             "proof_bound": "i64 model, |count| <= 1e6 (bounded proof)",
              "scope": "engine_invariant"},
         ],
     }
@@ -157,6 +164,20 @@ class RustHybridStep(Step):
                     _fail("mass_balanced_reactions",
                           "reactions are not mass-balanced, so the proven "
                           f"total-conservation ensures does not apply: {unbalanced}")
+                # The proven conservation is bit-exact only in the f64-representable
+                # integer domain (< 2^53). An initial count at/above that bound is
+                # already outside the domain the ensures is claimed in.
+                representable_max = 2 ** 53
+                too_big = [
+                    s.get("id", "<unnamed>")
+                    for s in model.get("species", [])
+                    if abs(float(s.get("initial", 0) or 0)) >= representable_max
+                ]
+                if too_big:
+                    _fail("representable",
+                          "initial counts at/above 2^53 are outside the f64-exact "
+                          "integer domain, so the proven conservation ensures does "
+                          f"not apply: {too_big}")
 
         return (len(findings) == 0, findings)
 
